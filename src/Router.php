@@ -8,9 +8,33 @@ use FastShit\HttpStatuses\HttpStatus;
 use FastShit\HttpStatuses\HttpStatus404;
 use FastShit\HttpStatuses\HttpStatus500;
 use Exception;
+use ReflectionClass;
+use ReflectionMethod;
 
+/**
+ * Finds the controller and the action for a path: /password/reset/ is Controllers\Password\Reset\Index's IndexAction,
+ * /oauth2/token is Controllers\Oauth2\Index's TokenCustomAction (the method's name in any case: tokenCustomAction),
+ * and a path under a controller that has a RelativeAction, such as /site-icons/a-client/, is that action with the rest
+ * as its relative path.
+ *
+ * Every action has exactly one path. Whatever protects a path in front of PHP, a rate limit in a firewall or an
+ * Apache <Location>, then protects the action, and no other spelling walks around it:
+ * - A segment that chooses a class or a method is in its one canonical form: lowercase ascii letters and digits, with
+ *   single hyphens between them (two-factor for TwoFactor, end-session for endSession). The class and the method must
+ *   be named exactly that, so that /passwordreset/ does not reach PasswordReset just because PHP compares class and
+ *   method names without regard to case.
+ * - A segment that is not canonical chooses nothing. It, and everything after it, can only be the relative path of a
+ *   RelativeAction further up, which is where ids and file names go.
+ * - An empty segment, as in //login/ or /password//reset/, is sent with a redirect to the path without it, never run.
+ * - A path of more than MAX_SEGMENTS segments is not found, so that looking for a controller stays cheap.
+ *
+ * The router does not look at the http method: every action checks it itself.
+ */
 class Router
 {
+    private const int MAX_SEGMENTS = 32;
+    private const string CUSTOM_ACTION = 'CustomAction';
+
     protected string $controllerNamespace;
     protected string $controllerName;
     protected Request $request;
@@ -43,90 +67,66 @@ class Router
 
         try {
             $uriParts = self::SplitOnQueryString($uri);
+            $path = $uriParts->path !== '' ? $uriParts->path : '/';
+            $endsWithSlash = str_ends_with($path, '/');
+            $segments = array_values(array_filter(explode('/', $path), static fn(string $segment): bool => $segment !== ''));
 
-            // Does the request end with a slash?
-            $endsWithSlash = (mb_substr($uriParts->path, -1) === '/');
-
-            // Split the request into segments
-            $requestSegments = explode('/', trim($uriParts->path, '/'));
-
-            // Path for controller
-            $controllerPathArray = [
-                ''
-            ];
-            $folderSegment = '';
-
-            // Path for url
-            $urlPathArray = [
-                '/'
-            ];
-            $pathSegment = '/';
-            foreach ($requestSegments as $requestSegment) {
-                if ($requestSegment !== '') {
-                    $folderSegment .= self::ConvertToStudlyCaps($requestSegment) . '/';
-                    $controllerPathArray[] = $folderSegment;
-
-                    $pathSegment .= $requestSegment . '/';
-                    $urlPathArray[] = $pathSegment;
-                }
+            // Sent to the path without its empty segments rather than run as that path. The path built here always
+            // starts with exactly one slash, so it cannot be a protocol-relative url such as //evil.com.
+            $normalizedPath = '/' . implode('/', $segments) . ($segments !== [] && $endsWithSlash ? '/' : '');
+            if ($normalizedPath !== $path) {
+                $this->Redirect($normalizedPath, $uriParts->queryString);
+                return;
             }
-            $controllerPathArray = array_reverse($controllerPathArray);
-            $urlPathArray = array_reverse($urlPathArray);
 
-            // When the path do not end with a slash, check if the last path segment corresponds with a method name in the controller class
-            if (!$endsWithSlash && isset($controllerPathArray[1])) {
-                $controller = str_replace('/', '\\', $controllerPathArray[1]);
-                $controllerClass = $this->controllerNamespace . $controller . $this->controllerName;
+            if (count($segments) > self::MAX_SEGMENTS) {
+                throw new ($this->GetStatusClassName(404))($this->request);
+            }
 
-                $methodName = self::ConvertToStudlyCaps(end($requestSegments));
-                $methodAction = $methodName . 'CustomAction';
+            // Only the canonical segments from the start can choose a controller or a method
+            $canonicalCount = 0;
+            while ($canonicalCount < count($segments) && self::IsCanonicalSegment($segments[$canonicalCount])) {
+                $canonicalCount++;
+            }
 
-                $baseUrl = ($urlPathArray[1] ?? '') . end($requestSegments);
+            // A method, when the whole path is canonical and does not end with a slash: the last segment names a
+            // custom action of the controller the segments before it name
+            if (!$endsWithSlash && $segments !== [] && $canonicalCount === count($segments)) {
+                $methodSegment = $segments[count($segments) - 1];
+                $controllerClass = $this->GetControllerClass(array_slice($segments, 0, -1));
+                $methodAction = self::ToStudlyCaps($methodSegment) . self::CUSTOM_ACTION;
 
-                if (class_exists($controllerClass)) {
-                    if (method_exists($controllerClass, $methodAction)) {
-                        $class = new $controllerClass($this->request, $baseUrl);
-                        $class->$methodAction(); // @phpstan-ignore method.dynamicName
-                        return;
-                    }
+                if (self::IsExactClass($controllerClass) && self::IsExactCustomAction($controllerClass, $methodAction, $methodSegment)) {
+                    $baseUrl = self::GetUrlPath(array_slice($segments, 0, -1)) . $methodSegment;
+                    $class = new $controllerClass($this->request, $baseUrl);
+                    $class->$methodAction(); // @phpstan-ignore method.dynamicName
+                    return;
                 }
 
                 $testedClasses[] = $controllerClass . '->' . $methodAction;
             }
 
-            // Check all allowed combinations of the path, beginning with the most accurate
-            foreach ($controllerPathArray as $level => $currentPath) {
-                $controller = str_replace('/', '\\', $currentPath);
-                $controllerClass = $this->controllerNamespace . $controller . $this->controllerName;
+            // A controller, beginning with the most accurate: the whole path's IndexAction, then the RelativeAction of
+            // each shorter canonical prefix
+            for ($length = $canonicalCount; $length >= 0; $length--) {
+                $prefix = array_slice($segments, 0, $length);
+                $controllerClass = $this->GetControllerClass($prefix);
+                $methodAction = ($length === count($segments) ? 'IndexAction' : 'RelativeAction');
 
-                // Level 0 means that the path points to a specific method
-                $methodAction = ($level === 0 ? 'IndexAction' : 'RelativeAction');
-
-                if (class_exists($controllerClass)) {
-                    if (method_exists($controllerClass, $methodAction)) {
-                        // Normalize the path so it starts with exactly one slash,
-                        // preventing open redirects via protocol-relative URLs (e.g. //evil.com).
-                        $safePath = '/' . ltrim($uriParts->path, '/');
-
-                        if (!$endsWithSlash) {
-                            $redirect = $safePath . '/' . ($uriParts->queryString !== null ? '?' . $uriParts->queryString : '');
-                            header('Location: ' . $redirect, true, ($this->devEnvironment ? 302 : 301));
-                            return;
-                        } else if ($uriParts->path !== (rtrim($uriParts->path, '/') . '/')) {
-                            $redirect = rtrim($safePath, '/') . '/' . ($uriParts->queryString !== null ? '?' . $uriParts->queryString : '');
-                            header('Location: ' . $redirect, true, ($this->devEnvironment ? 302 : 301));
-                            return;
-                        }
-
-                        $path = $urlPathArray[$level] ?? throw new Exception('Path not found');
-                        $class = new $controllerClass($this->request, $path);
-                        $relativePath = mb_substr($uriParts->path, mb_strlen($path));
-                        /**
-                         * @phpstan-ignore method.dynamicName, method.notFound, method.notFound
-                         */
-                        $class->$methodAction($relativePath);
+                if (self::IsExactClass($controllerClass) && method_exists($controllerClass, $methodAction)) {
+                    if (!$endsWithSlash) {
+                        $this->Redirect($path . '/', $uriParts->queryString);
                         return;
                     }
+
+                    $urlPath = self::GetUrlPath($prefix);
+                    $class = new $controllerClass($this->request, $urlPath);
+                    $relativePath = substr($path, strlen($urlPath));
+                    /**
+                     * @phpstan-ignore method.dynamicName, method.notFound, method.notFound
+                     */
+                    $class->$methodAction($relativePath);
+                    return;
                 }
 
                 $testedClasses[] = $controllerClass . '->' . $methodAction;
@@ -159,10 +159,69 @@ class Router
         }
     }
 
+    /**
+     * Lowercase ascii letters and digits, with single hyphens between them: the one way a class or a method is written
+     * in a path.
+     */
+    public static function IsCanonicalSegment(string $segment): bool
+    {
+        return $segment !== ''
+            && strspn($segment, 'abcdefghijklmnopqrstuvwxyz0123456789-') === strlen($segment)
+            && $segment[0] !== '-'
+            && $segment[strlen($segment) - 1] !== '-'
+            && !str_contains($segment, '--');
+    }
+
     /** @return class-string<HttpStatus> */
     private function GetStatusClassName(int $statusCode): string
     {
         return $this->HttpStatusClasses[$statusCode] ?? throw new Exception('No status class defined for status code ' . $statusCode);
+    }
+
+    /** @param list<string> $segments canonical */
+    private function GetControllerClass(array $segments): string
+    {
+        $namespace = '';
+        foreach ($segments as $segment) {
+            $namespace .= self::ToStudlyCaps($segment) . '\\';
+        }
+
+        return $this->controllerNamespace . $namespace . $this->controllerName;
+    }
+
+    /**
+     * The class exists under exactly this name. PHP finds a class whatever the case of its name, and on a file system
+     * that ignores case the autoloader finds its file too, so without this /passwordreset/ would reach PasswordReset.
+     */
+    private static function IsExactClass(string $class): bool
+    {
+        return class_exists($class) && (new ReflectionClass($class))->getName() === ltrim($class, '\\');
+    }
+
+    /**
+     * The custom action exists, and its own name, written as a path, is the segment: getData and GetData are both
+     * get-data, and getdata is not. PHP finds a method whatever the case of its name.
+     */
+    private static function IsExactCustomAction(string $class, string $method, string $segment): bool
+    {
+        if (!method_exists($class, $method)) {
+            return false;
+        }
+
+        $name = (new ReflectionMethod($class, $method))->getName();
+
+        return self::ToSegment(substr($name, 0, -strlen(self::CUSTOM_ACTION))) === $segment;
+    }
+
+    /** @param list<string> $segments */
+    private static function GetUrlPath(array $segments): string
+    {
+        return '/' . implode('', array_map(static fn(string $segment): string => $segment . '/', $segments));
+    }
+
+    private function Redirect(string $path, ?string $queryString): void
+    {
+        header('Location: ' . $path . ($queryString !== null ? '?' . $queryString : ''), true, ($this->devEnvironment ? 302 : 301));
     }
 
     private static function SplitOnQueryString(string $url): SplitOnQueryStringResult
@@ -181,12 +240,16 @@ class Router
         );
     }
 
-    private static function ConvertToStudlyCaps(string $string): string
+    /** two-factor is TwoFactor */
+    private static function ToStudlyCaps(string $segment): string
     {
-        return str_replace(' ', '', ucwords(str_replace([
-            '-',
-            '_'
-        ], ' ', $string)));
+        return str_replace('-', '', ucwords($segment, '-'));
+    }
+
+    /** TwoFactor and twoFactor are two-factor */
+    private static function ToSegment(string $name): string
+    {
+        return strtolower((string)preg_replace('/(?<!^)[A-Z]/', '-$0', $name));
     }
 }
 
